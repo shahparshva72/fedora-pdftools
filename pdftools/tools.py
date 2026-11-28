@@ -49,11 +49,21 @@ class Tool:
     run: object
     needs: tuple
     accepts: tuple = PDF
-    multiple: bool = False
+    multiple: bool = False  # the operation itself combines several files
+    batch: bool = True  # otherwise several files are processed one by one into a folder
+    visual: bool = False  # uses the thumbnail page organiser instead of an options form
     output: str = "pdf"  # pdf, txt or folder
     suffix: str = ""
     action: str = ""
     options: list = field(default_factory=list)
+
+    @property
+    def many(self):
+        return self.multiple or self.batch
+
+    def output_name(self, src):
+        ext = "pdf" if self.output == "folder" else self.output
+        return f"{src.stem}-{self.suffix}.{ext}" if self.suffix else f"{src.stem}.{ext}"
 
     def missing(self):
         return [n for n in self.needs if not available(n)]
@@ -80,6 +90,9 @@ def _ocr_languages():
 
 CATEGORIES = [
     ("Organise", [
+        Tool("organise", "Organise pages", "See every page, then reorder, rotate and delete by hand",
+             "view-grid-symbolic", backend.organise, ("pikepdf",), multiple=True, visual=True,
+             suffix="organised", action="Save"),
         Tool("merge", "Merge PDF", "Combine several PDFs into one, in the order you choose",
              "edit-copy-symbolic", backend.merge, ("pikepdf",), multiple=True, suffix="merged", action="Merge"),
         Tool("split", "Split PDF", "Break one PDF into several files",
@@ -113,12 +126,13 @@ CATEGORIES = [
              ]),
     ]),
     ("Optimise and convert", [
-        Tool("compress", "Compress PDF", "Make a PDF smaller by downsampling its images",
-             "folder-download-symbolic", backend.compress, ("gs",), suffix="compressed", action="Compress",
+        Tool("compress", "Compress PDF", "Make a PDF smaller, with or without lowering image quality",
+             "folder-download-symbolic", backend.compress, ("gs", "pikepdf"), suffix="compressed", action="Compress",
              options=[Opt("level", "Compression", "choice", "ebook", [
                  ("printer", "Light: best quality, 300 dpi images"),
                  ("ebook", "Recommended: good quality, 150 dpi images"),
-                 ("screen", "Strong: smallest file, 72 dpi images")])]),
+                 ("screen", "Strong: smallest file, 72 dpi images"),
+                 ("lossless", "Lossless: repack only, nothing is changed")])]),
         Tool("pdf_to_images", "PDF to images", "Save every page as a PNG or JPEG",
              "image-x-generic-symbolic", backend.pdf_to_images, ("pdftoppm",), multiple=True, output="folder",
              action="Convert", options=[

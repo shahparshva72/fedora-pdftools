@@ -61,6 +61,16 @@ class Organise(Base):
         self.run_tool("merge", [b, a])
         self.assertEqual(sheets(self.out), [1, 2, 3, 1, 2])
 
+    def test_organise_reorders_rotates_and_combines_files(self):
+        import pikepdf
+        a, b = self.pdf(3, "a.pdf"), self.pdf(2, "b.pdf")
+        TOOLS["organise"].run(Job(), [a, b], self.out, {"pages": [(1, 1, 0), (0, 2, 90), (0, 0, 450)]})
+        with pikepdf.open(self.out) as pdf:
+            self.assertEqual([int(p.get("/Rotate", 0)) for p in pdf.pages], [0, 90, 90])
+        self.assertEqual(len(text(self.out)), 3)
+        with self.assertRaisesRegex(ToolError, "no pages"):
+            TOOLS["organise"].run(Job(), [a], self.out, {"pages": []})
+
     def test_split_each_every_and_ranges(self):
         src = self.pdf(5)
         self.run_tool("split", [src], self.folder)
@@ -144,6 +154,18 @@ class Convert(Base):
         self.assertEqual(sheets(self.out), [1, 2, 3])
         self.assertLessEqual(self.out.stat().st_size, src.stat().st_size)
 
+    @unittest.skipUnless(available("pikepdf"), "pikepdf not installed")
+    def test_lossless_compress_keeps_pages_bit_for_bit(self):
+        import pikepdf
+        src = self.dir / "loose.pdf"
+        with pikepdf.open(self.pdf(3)) as pdf:
+            pdf.save(src, compress_streams=False, object_stream_mode=pikepdf.ObjectStreamMode.disable)
+        self.run_tool("compress", [src], level="lossless")
+        self.assertLess(self.out.stat().st_size, src.stat().st_size)
+        with pikepdf.open(src) as before, pikepdf.open(self.out) as after:
+            self.assertEqual([p.Contents.read_bytes() for p in before.pages],
+                             [p.Contents.read_bytes() for p in after.pages])
+
     @unittest.skipUnless(available("pdftoppm"), "poppler-utils not installed")
     def test_pdf_to_images(self):
         self.run_tool("pdf_to_images", [self.pdf(2)], self.folder, format="jpeg", dpi="72")
@@ -184,6 +206,38 @@ class Convert(Base):
         im.save(pdf, resolution=150)
         self.run_tool("ocr", [pdf])
         self.assertEqual(text(self.out), [["Fedora"]])
+
+
+class Batch(Base):
+    @unittest.skipUnless(available("pikepdf"), "pikepdf not installed")
+    def test_each_file_gets_its_own_output_and_bad_files_are_reported(self):
+        tool = TOOLS["rotate"]
+        good, short = self.pdf(3, "good.pdf"), self.pdf(1, "short.pdf")
+        (self.folder / "good-rotated.pdf").write_text("already here")
+        statuses = []
+        summary, failures = backend.run_batch(Job(statuses.append), tool.run, [good, short], self.folder,
+                                              defaults("rotate", pages="2"), tool.output_name)
+        self.assertEqual(summary, "Processed 1 of 2 files")
+        self.assertEqual(failures, ["short.pdf: Page 2 is out of range: the document has 1 page"])
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["good-rotated (2).pdf", "good-rotated.pdf"])
+        self.assertEqual((self.folder / "good-rotated.pdf").read_text(), "already here")
+
+    @unittest.skipUnless(available("pikepdf"), "pikepdf not installed")
+    def test_folder_tools_and_total_failure(self):
+        a, b = self.pdf(2, "a.pdf"), self.pdf(1, "b.pdf")
+        backend.run_batch(Job(), TOOLS["split"].run, [a, b], self.folder, defaults("split"))
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["a-1.pdf", "a-2.pdf", "b-1.pdf"])
+        with self.assertRaisesRegex(ToolError, "None of the files"):
+            backend.run_batch(Job(), TOOLS["extract"].run, [a, b], self.folder, defaults("extract", pages="7"),
+                              TOOLS["extract"].output_name)
+
+    @unittest.skipUnless(available("pdftotext"), "poppler-utils not installed")
+    def test_status_says_which_file(self):
+        statuses = []
+        backend.run_batch(Job(statuses.append), TOOLS["pdf_to_text"].run, [self.pdf(1, "a.pdf"), self.pdf(1, "b.pdf")],
+                          self.folder, defaults("pdf_to_text"), TOOLS["pdf_to_text"].output_name)
+        self.assertEqual(statuses, ["File 1 of 2: Extracting text", "File 2 of 2: Extracting text"])
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["a.txt", "b.txt"])
 
 
 class Jobs(Base):

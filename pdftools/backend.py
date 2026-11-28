@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from .pages import parse_groups, parse_pages
+from .pages import PageRangeError, parse_groups, parse_pages
 
 
 class ToolError(Exception):
@@ -30,11 +30,12 @@ class Job:
         self._on_status = on_status
         self._proc = None
         self.cancelled = False
+        self.prefix = ""
 
     def status(self, text):
         self.check()
         if self._on_status:
-            self._on_status(text)
+            self._on_status(self.prefix + text)
 
     def check(self):
         if self.cancelled:
@@ -89,15 +90,42 @@ def _atomic(output):
             os.unlink(tmp)
 
 
-def _place(src, folder, name):
-    """Move ``src`` into ``folder`` as ``name`` without overwriting anything already there."""
+def _unique(folder, name):
+    """A path for ``name`` in ``folder`` that doesn't exist yet: name.pdf, name (2).pdf, ..."""
     target = Path(folder) / name
     n = 2
     while target.exists():
         target = Path(folder) / f"{Path(name).stem} ({n}){Path(name).suffix}"
         n += 1
+    return target
+
+
+def _place(src, folder, name):
+    """Move ``src`` into ``folder`` as ``name`` without overwriting anything already there."""
+    target = _unique(folder, name)
     shutil.move(src, target)
     return target
+
+
+def run_batch(job, op, inputs, folder, opts, name_for=None):
+    """Run a one-file operation on each input in turn, saving into ``folder``.
+
+    ``name_for(src)`` gives the output file name; leave it out for operations that
+    write into a folder themselves. One bad file doesn't stop the rest. Returns
+    ``(summary, failures)`` with one line per file that failed.
+    """
+    failures = []
+    for n, src in enumerate(inputs, 1):
+        job.check()
+        job.prefix = f"File {n} of {len(inputs)}: "
+        try:
+            op(job, [src], _unique(folder, name_for(src)) if name_for else folder, opts)
+        except (ToolError, PageRangeError) as e:
+            failures.append(f"{src.name}: {str(e).splitlines()[0]}")
+    job.prefix = ""
+    if len(failures) == len(inputs):
+        raise ToolError("None of the files could be processed.\n\n" + "\n".join(failures))
+    return f"Processed {len(inputs) - len(failures)} of {_plural(len(inputs), 'file')}", failures
 
 
 def _open(path, password=""):
@@ -132,6 +160,26 @@ def merge(job, inputs, output, opts):
         with _atomic(output) as tmp:
             dst.save(tmp)
     return f"Merged {_plural(len(inputs), 'file')} into {_plural(len(dst.pages), 'page')}"
+
+
+def organise(job, inputs, output, opts):
+    """Build a PDF from ``opts["pages"]``: (input number, page number, extra rotation), all 0-based."""
+    import pikepdf
+    plan = opts["pages"]
+    if not plan:
+        raise ToolError("There are no pages left to save.")
+    dst = pikepdf.Pdf.new()
+    with contextlib.ExitStack() as stack:
+        sources = {}
+        for which, index, rotation in plan:
+            if which not in sources:
+                sources[which] = stack.enter_context(_open(inputs[which]))
+            dst.pages.append(sources[which].pages[index])
+            if rotation % 360:
+                dst.pages[-1].rotate(rotation % 360, relative=True)
+        with _atomic(output) as tmp:
+            dst.save(tmp)
+    return f"Saved {_plural(len(plan), 'page')}"
 
 
 def split(job, inputs, output, opts):
@@ -204,8 +252,15 @@ def compress(job, inputs, output, opts):
     src = inputs[0]
     job.status("Compressing")
     with _atomic(output) as tmp:
-        job.run(["gs", "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.5", f"-dPDFSETTINGS=/{opts['level']}",
-                 "-dNOPAUSE", "-dBATCH", "-dQUIET", "-dSAFER", f"-sOutputFile={tmp}", src], "Compression")
+        if opts["level"] == "lossless":
+            import pikepdf
+            with _open(src) as pdf:
+                pdf.remove_unreferenced_resources()
+                pdf.save(tmp, compress_streams=True, recompress_flate=True,
+                         object_stream_mode=pikepdf.ObjectStreamMode.generate)
+        else:
+            job.run(["gs", "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.5", f"-dPDFSETTINGS=/{opts['level']}",
+                     "-dNOPAUSE", "-dBATCH", "-dQUIET", "-dSAFER", f"-sOutputFile={tmp}", src], "Compression")
         before, after = src.stat().st_size, tmp.stat().st_size
         if after >= before:
             shutil.copyfile(src, tmp)
