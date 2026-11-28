@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=PDF Tools
+Comment=Merge, split, compress, convert and protect PDFs, entirely on this computer
+Exec=@LAUNCHER@ %F
+Icon=org.local.PdfTools
+Terminal=false
+Categories=Office;GTK;
+Keywords=pdf;merge;split;compress;convert;ocr;watermark;
+MimeType=application/pdf;
+StartupNotify=true
